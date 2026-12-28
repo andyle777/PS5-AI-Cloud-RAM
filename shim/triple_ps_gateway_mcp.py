@@ -225,18 +225,32 @@ def get_amplified_link_profile() -> Dict[str, Any]:
 
 @mcp.tool()
 def set_link_amplifier_profile(medium_name: str) -> Dict[str, Any]:
-    medium = LinkMedium[medium_name.upper()]
-    _AMPLIFIER.active_medium = medium
-    # Lock the manual profile (fix, 28 Dec 2026): without
-    # manual_lock=True the next detect_active_interface() call
-    # silently overwrites the operator's chosen medium.
-    _AMPLIFIER.manual_lock = True
+    """
+    Locks a specific amplifier profile ('FIBER_ETHERNET', 'WIFI_MESH', 'CELLULAR_5G',
+    'SATELLITE_LEO', 'OFFLINE_LOCAL') or pass 'AUTO' to release manual lock.
+    (Updated 28 Dec 2026 for the hardened amplifier API: locks via
+    locked_medium + manual_lock; 'AUTO' releases. The previous
+    version wrote a stray active_medium attribute the new amplifier
+    does not use.)
+    """
+    key = medium_name.upper()
+    if key == "AUTO":
+        _AMPLIFIER.manual_lock = False
+        iface, effective = _AMPLIFIER.detect_active_interface()
+    else:
+        target = LinkMedium[key]
+        _AMPLIFIER.locked_medium = target
+        _AMPLIFIER.manual_lock = True
+        effective = target
+
     _AMPLIFIER.sync_to_shared_bus()
     prof = _AMPLIFIER.current_profile()
     return {
-        "status": "AMPLIFIER_PROFILE_LOCKED",
-        "link_medium": medium.name,
+        "status": "AUTO_UNLOCKED" if key == "AUTO" else "LOCKED",
+        "manual_lock": _AMPLIFIER.manual_lock,
+        "effective_medium": effective.name,
         "optimal_mtu_payload": prof.mtu_payload_bytes,
+        "data_shards": prof.data_shards,
         "fec_parity_shards": prof.fec_parity_shards,
         "pacing_us": prof.pacing_us,
         "recommended_prefetch_pages": prof.recommended_prefetch_pages,

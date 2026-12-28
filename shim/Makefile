@@ -81,8 +81,10 @@ logs-cloud:
 
 # Linux kernel network tuning for 5G/Starlink uplinks (draft-supplied,
 # 28 Dec 2026): fq_codel + BBR, 16 MiB socket buffers, and CAP_NET_RAW
-# for python3 so SO_BINDTODEVICE works without root. NOT run on this
-# VM (no sudo); dry-run verified only.
+CAP_NET_RAW for SO_BINDTODEVICE is scoped via
+# AmbientCapabilities in triple-ps-stack.service (hardened revision,
+# 28 Dec 2026) — no global setcap on /usr/bin/python3. NOT run on
+# this VM (no sudo); dry-run verified only.
 .PHONY: tune-linux-net
 tune-linux-net:
 	sudo modprobe tcp_bbr sch_fq_codel
@@ -91,4 +93,3 @@ tune-linux-net:
 	sudo sysctl -w net.core.rmem_max=16777216
 	sudo sysctl -w net.core.wmem_max=16777216
 	sudo sysctl -w net.ipv4.ip_no_pmtu_disc=0
-	sudo setcap cap_net_raw+ep $$(readlink -f /usr/bin/python3)
