@@ -43,6 +43,9 @@ The real machine's pool mechanics (dmem vs Flexible Memory, the
 two-step allocate→map API, page sizes): [DMEM.md](DMEM.md).
 And the emulation made executable — a Linux host shim for the dmem
 API, compiled and verified: [SHIM.md](SHIM.md).
+Scaling the pool across AI Cloud, 5G and LEO satellite links — the
+four-arena partition, jitter protocol, and the userfaultfd demand-
+paging extension: [CLOUD.md](CLOUD.md).
 
 ## The seat
 

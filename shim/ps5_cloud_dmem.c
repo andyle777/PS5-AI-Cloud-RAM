@@ -1,0 +1,75 @@
+/*
+ * ps5_cloud_dmem.c — network-backed dmem demand paging (Linux host)
+ *
+ * Extends ps5_dmem_shim.c: registers a dmem virtual arena with
+ * userfaultfd so a network worker thread can hydrate missing 64 KiB
+ * pages fetched (compressed) from the AI cloud over 5G / LEO satellite
+ * links and decompressed into the staging ring. See CLOUD.md.
+ *
+ * Filed 28 Dec 2026 from Andy's design draft, adjudicated by Samus:
+ *  - compiles clean (gcc -O2 -Wall -c) on this VM;
+ *  - runtime registration is environment-gated here:
+ *    vm.unprivileged_userfaultfd=0 and no CAP_SYS_PTRACE, so the
+ *    userfaultfd syscall returns EPERM in this VM (probe run, recorded
+ *    in CLOUD.md). On a host with the sysctl on or the capability
+ *    present, the path below is the standard one.
+ *  - ONE GUARD ADDED by Samus (the draft had none): the arena base and
+ *    length must be 64 KiB multiples. ps5_hydrate_cloud_dmem_page
+ *    rounds fault addresses down to 64 KiB and copies a full 64 KiB;
+ *    without the guard, a fault near the arena's tail could round
+ *    outside the registered range and the UFFDIO_COPY would fail (or,
+ *    for a range that crosses into an adjacent registered arena, land
+ *    in the wrong one).
+ */
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/userfaultfd.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+#include <errno.h>
+
+#define PS5_CLOUD_PAGE_SIZE (64ULL * 1024ULL) // 64 KiB network-streamed page granularity
+
+// Registers a 64 KiB-aligned dmem virtual region for asynchronous AI-Cloud page hydration
+int ps5_register_cloud_dmem_arena(void *dmem_virt_base, size_t arena_len) {
+    // Samus guard: base and length must be 64 KiB multiples (see header).
+    if (((uintptr_t)dmem_virt_base & (PS5_CLOUD_PAGE_SIZE - 1)) != 0 ||
+        (arena_len & (PS5_CLOUD_PAGE_SIZE - 1)) != 0 || arena_len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    int uffd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+    if (uffd < 0) return -1;
+
+    struct uffdio_api api = { .api = UFFD_API, .features = 0 };
+    if (ioctl(uffd, UFFDIO_API, &api) < 0) {
+        close(uffd);
+        return -1;
+    }
+
+    struct uffdio_register reg = {
+        .range = { .start = (uintptr_t)dmem_virt_base, .len = arena_len },
+        .mode  = UFFDIO_REGISTER_MODE_MISSING
+    };
+    if (ioctl(uffd, UFFDIO_REGISTER, &reg) < 0) {
+        close(uffd);
+        return -1;
+    }
+    return uffd; // Poll this fd on a network thread to hydrate pages from AI Cloud over 5G/Starlink
+}
+
+// Hydrates a missing 64 KiB dmem page once received & decompressed from the AI Cloud
+int ps5_hydrate_cloud_dmem_page(int uffd, uintptr_t fault_page_addr, const void *decompressed_64k) {
+    struct uffdio_copy copy = {
+        .dst  = fault_page_addr & ~(PS5_CLOUD_PAGE_SIZE - 1),
+        .src  = (uintptr_t)decompressed_64k,
+        .len  = PS5_CLOUD_PAGE_SIZE,
+        .mode = 0
+    };
+    return ioctl(uffd, UFFDIO_COPY, &copy);
+}
