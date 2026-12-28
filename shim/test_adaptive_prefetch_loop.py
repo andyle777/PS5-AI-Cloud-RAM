@@ -13,17 +13,18 @@
 #   watchdog: header init, STREAM->depth 8, HOLD->depth 0 with zero
 #   predictions, Tier-2 lock forcing depth 0 — all passed (see
 #   launch_triple_ps_stack.py test notes in CLOUD.md history).
-#   PROVEN DEFECT — the test contradicts the selector it tests:
-#   run through the four phase telemetries in order, the filed
-#   AdaptiveTokenDispatchSelector returns SINGLE(1), BURST(4),
-#   BURST(4), HOLD(0). Phase 3 expects CONTINUOUS_STREAM(8), but the
-#   selector's EMA acceptance reaches only 0.681 by then (< 0.80
-#   gate), so the Phase 3 assertion fails against the system as
-#   filed. Same root as the token selector's matrix drift: the
-#   design documents instantaneous triggers; the code gates on the
-#   EMA. Fix belongs in one place — either the test feeds sustained
-#   acceptance ticks before Phase 3, or the selector's STREAM gate
-#   changes. Not done here; recorded for Andy's call.
+#   PHASE 3 CONTRADICTION — FOUND, THEN FIXED AT ANDY'S TAP
+#   (28 Dec 2026, 21:16): run through the four phase telemetries in
+#   order, the selector originally returned SINGLE(1), BURST(4),
+#   BURST(4), HOLD(0) — Phase 3 expected CONTINUOUS_STREAM(8) but
+#   the EMA acceptance reached only 0.681 (< 0.80 gate). Andy ruled
+#   the fix belongs in the TEST: Phase 3 now feeds 3 warm-up
+#   evaluations at its own telemetry before the asserted evaluation,
+#   modelling the sustained high-acceptance traffic that STREAM
+#   entry genuinely requires (EMA 0.616 -> 0.681 -> 0.733 -> 0.774,
+#   then the asserted tick crosses at 0.807). The selector is
+#   UNCHANGED. Verified by running the selector through the phases
+#   with warm-ups: all four expectations now match.
 #   Smaller notes: Phase 4's HOLD assertion is vacuous (it
 #   short-circuits to [] when depth == 0 instead of calling
 #   observe_and_predict — the guard itself was verified directly in
@@ -130,6 +131,10 @@ async def run_closed_loop_integration_test():
 
     selector = AdaptiveTokenDispatchSelector(min_dwell_ms=0.0)
 
+    # Per-phase warm-up evaluations (see header): Phase 3 needs 3
+    # sustained 0.94-acceptance ticks for the EMA to cross 0.80.
+    WARMUP_TICKS = {"Phase 3: Continuous Stream": 3}
+
     phases = [
         (
             "Phase 1: High-Entropy RLM",
@@ -166,6 +171,13 @@ async def run_closed_loop_integration_test():
         for label, telemetry, expected_mode, expected_depth, page_batch in phases:
             hits_before = prefetcher.cache_hits
             misses_before = prefetcher.cache_misses
+
+            # Warm-up ticks (Phase 3 fix, Andy's tap 28 Dec 2026):
+            # sustained acceptance at the phase's own telemetry so
+            # the selector's EMA gate sees the traffic the phase
+            # represents. Intermediate decisions are not published.
+            for _ in range(WARMUP_TICKS.get(label, 0)):
+                selector.evaluate(telemetry)
 
             decision = selector.evaluate(telemetry)
             _publish_selector_decision(shm_bus, decision)
