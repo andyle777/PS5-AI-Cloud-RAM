@@ -125,6 +125,23 @@ header with the evidence:
   a capable host; both are gated here (userfaultfd EPERM; UDP sends
   denied by the sandbox — each proven separately).
 
-**The one gate for the whole stack:** replace the rotate/XOR codec
-with true GF(256) Reed-Solomon and verify a real per-page CRC before
-hydration. Everything else is built; that is the load-bearing fix.
+**The one gate for the whole stack** was replacing the rotate/XOR
+codec with true GF(256) Reed-Solomon plus a per-page CRC before
+hydration. **That gate is now LIFTED (28 Dec 2026, Andy's tap):**
+`shim/fec_rs.py` implements a systematic GF(256) Reed-Solomon —
+(56,48) on the UDP geometry, (74,64) on the QUIC geometry — and
+CRC32(page) rides in every shard header, verified before any page
+is released; a mismatch withholds the page and counts a failure.
+Evidence (this VM): all 56 single losses and all 1,540 loss pairs
+reconstruct byte-exact; 300 random 3–8-loss patterns exact; 150
+random 1–10-loss patterns exact on the QUIC geometry; 9 losses
+fail loudly (None); a single flipped byte is caught by CRC at 0
+and at 4 losses. The in-process end-to-end that previously failed
+now reads **20/20 exact at 0%, 2% and 8% loss** (was 20/13/1).
+Encode 2.53 ms/page, 6-loss decode 3.39 ms/page. The streamer's
+own self-test — the one that failed on arrival — passes.
+What remains gated is environmental, not correctness: userfaultfd
+registration is EPERM on this VM, UDP sends are sandbox-denied,
+and no MCP server from this repo is registered without Andy's
+explicit call (the merged VU1 gateway in particular stands held
+under the standing vu1_mcp_server ruling).

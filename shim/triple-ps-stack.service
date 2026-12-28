@@ -1,0 +1,40 @@
+[Unit]
+Description=Unified PS2/PS3/PS5 Cloud-Edge DMEM & Virtual Blu-Ray Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/triple-ps-stack
+EnvironmentFile=/etc/default/triple-ps-stack
+Environment=PYTHONUNBUFFERED=1
+
+# Prepare kernel modules & unprivileged userfaultfd for PS5 DMEM demand paging
+ExecStartPre=/sbin/modprobe nbd max_part=8
+ExecStartPre=/sbin/sysctl -w vm.unprivileged_userfaultfd=1
+ExecStartPre=/bin/rm -f ${NBD_SOCK}
+
+# Launch unified Python/C UFFD + 0-RTT QUIC + NBD optical server
+ExecStart=/usr/bin/python3 /opt/triple-ps-stack/launch_triple_ps_stack.py \
+    --cloud-host ${CLOUD_HOST} \
+    --cloud-port ${CLOUD_PORT} \
+    --dmem-window-mb ${DMEM_WINDOW_MB} \
+    --virtual-disc-gb ${VIRTUAL_DISC_GB} \
+    --nvme-cache ${NVME_CACHE} \
+    --nbd-sock ${NBD_SOCK} \
+    --cert /opt/triple-ps-stack/dmem_cloud.crt \
+    ${EXTRA_FLAGS}
+
+# Wait up to 5s for Unix socket creation, then bind /dev/nbd0 with 2048B Blu-ray sectors
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do [ -S "${NBD_SOCK}" ] && break; sleep 0.1; done; /usr/sbin/nbd-client -N ps3_bd -b 2048 -unix ${NBD_SOCK} ${NBD_DEV}'
+
+# Detach /dev/nbd0 cleanly before stopping the daemon
+ExecStopPost=-/usr/sbin/nbd-client -d ${NBD_DEV}
+ExecStopPost=-/bin/rm -f ${NBD_SOCK}
+
+Restart=on-failure
+RestartSec=3
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

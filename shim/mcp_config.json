@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "triple-ps-control": {
+      "command": "python3",
+      "args": ["/opt/triple-ps-stack/triple_ps_control_mcp.py"],
+      "env": { "PYTHONPATH": "/opt/triple-ps-stack" }
+    }
+  }
+}

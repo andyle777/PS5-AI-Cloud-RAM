@@ -19,6 +19,11 @@
 #       QuicDMEMClientProtocol (that method lived only in the draft's
 #       unapplied §3 patch). The UDP fallback branch is the only one
 #       consistent with the filed stack.
+#   WATCHDOG PATCH APPLIED (28 Dec 2026, draft-supplied): the
+#   0x80000000 manual tier-lock from the MCP control server is now
+#   honoured — a locked tier is adopted (and unsticks cloud_healthy
+#   from the tier) instead of being overwritten. The AUTO path
+#   below the lock remains self-referential, as recorded next.
 #   WATCHDOG: the failover telemetry is self-referential — link_up is
 #   fed drive.cloud_healthy, which evaluate_failover_tier itself
 #   sets; once False, the ladder can never climb back. And
@@ -26,8 +31,15 @@
 #   sits at the drive's 25.0 initial value forever), so the watchdog
 #   grades a link nobody is measuring. The tier it publishes is
 #   decorative until a real RTT/loss source is wired.
-#   QUICK-START ERRATUM: step 1 (`python3 cloud_dmem_server.py`) is a
-#   no-op — the filed server module defines classes only, no __main__.
+#   CORRECTION (28 Dec 2026, Samus — my error): an earlier version of
+#   this header claimed quick-start step 1 was a no-op because the
+#   server module "defines classes only". Wrong — the server draft's
+#   tail was truncated in transmission to me; the filed module DOES
+#   define run_cloud_dmem_server() (signature matches run_cloud_node.py
+#   exactly) and a __main__ that serves with defaults. Step 1 works.
+#   One real caveat: the __main__ default simulated_drop_rate is 0.08,
+#   so a bare launch serves with 8% simulated loss — set it to 0 for
+#   production (the cloud env file does).
 #   BUS LAYOUT: the (stage@0, tier@4) header invented here is the
 #   third incompatible /dev/shm/tri_ps_bus layout across the drafts
 #   (the Triple-PlayStation PoC's bus.py is a vector store; the VU1
@@ -98,13 +110,20 @@ async def link_health_watchdog(
             prefetcher.fec_recoveries / max(total_events, 1)
         ) * 0.12
 
-        tier = drive.evaluate_failover_tier(
-            cloud_rtt_ms=drive.last_cloud_rtt_ms,
-            packet_loss=est_loss,
-            link_up=drive.cloud_healthy,
-        )
-
-        struct.pack_into("<I", shm_bus, 4, int(tier))
+        # Respect manual FailoverTier lock set by the Muse agent via
+        # set_failover_tier() (bit 31 of the tier word, 0x80000000).
+        raw_tier = struct.unpack_from("<I", shm_bus, 4)[0]
+        if raw_tier & 0x80000000:
+            tier = FailoverTier(raw_tier & ~0x80000000)
+            drive.current_tier = tier
+            drive.cloud_healthy = (tier == FailoverTier.TIER_0_CLOUD_QUIC)
+        else:
+            tier = drive.evaluate_failover_tier(
+                cloud_rtt_ms=drive.last_cloud_rtt_ms,
+                packet_loss=est_loss,
+                link_up=drive.cloud_healthy,
+            )
+            struct.pack_into("<I", shm_bus, 4, int(tier))
 
         resident_mb = (len(evictor.lru) * PAGE_SIZE) / (1024 * 1024)
         print(

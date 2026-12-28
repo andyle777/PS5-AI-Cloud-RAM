@@ -1,0 +1,25 @@
+[Unit]
+Description=AI Cloud PS5 DMEM 64KiB Page & 0-RTT QUIC/FEC Responder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cloud-dmem-server
+EnvironmentFile=/etc/default/cloud-dmem-server
+Environment=PYTHONUNBUFFERED=1
+
+# Tune Linux UDP socket buffers & BBR for high-latency 5G / Starlink LEO links
+ExecStartPre=-/sbin/modprobe tcp_bbr
+ExecStartPre=-/sbin/sysctl -w net.core.rmem_max=16777216
+ExecStartPre=-/sbin/sysctl -w net.core.wmem_max=16777216
+ExecStartPre=-/sbin/sysctl -w net.ipv4.tcp_congestion_control=bbr
+
+ExecStart=/usr/bin/python3 /opt/cloud-dmem-server/run_cloud_node.py
+
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

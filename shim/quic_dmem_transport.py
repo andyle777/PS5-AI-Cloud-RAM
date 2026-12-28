@@ -12,13 +12,14 @@
 #   is exact: 64 x 1,024 B = 65,536 B with zero padding, frames of
 #   1,042 B sit inside the 1,200 B default datagram limit, parity
 #   10/64 = 15.6%.
-#   INHERITED DEFECT: QuicShardReassembler copies the streamer's
-#   rotate/XOR codec unchanged — same single-erasure limit, same
-#   silent corruption at 2+ data-shard loss. TLS 1.3 AEAD
-#   authenticates each datagram as SENT; it cannot detect wrong bytes
-#   manufactured by the reassembler AFTER decryption. Encryption is
-#   not integrity for reconstructed data. The GF(256) Reed-Solomon
-#   fix and a per-page CRC remain the gate for live use.
+#   INHERITED DEFECT — FIXED 28 Dec 2026 (Andy's tap): the original
+#   QuicShardReassembler copied the streamer's rotate/XOR codec
+#   (single-erasure, silent corruption). It now delegates to the
+#   same fec_rs.py GF(256) Reed-Solomon codec as the UDP path —
+#   systematic (74,64) — with CRC32(page) in every frame header,
+#   verified before release. (The standing caution remains true in
+#   general: TLS AEAD authenticates datagrams as sent; integrity of
+#   RECONSTRUCTED data comes from the CRC, not the encryption.)
 #   LIVE TEST BLOCKED HERE: QUIC rides UDP, and this sandbox denies
 #   UDP sends (EPERM, proven with raw sockets) — no handshake was
 #   exercised on this VM. Migration/BBR behaviour is configuration-
@@ -41,6 +42,7 @@ from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import DatagramFrameReceived, HandshakeCompleted, QuicEvent
 
 from cloud_dmem_streamer import PAGE_SIZE, AIPagePrefetcher
+from fec_rs import RSCodec, RSReassembler
 from cloud_dmem_server import CloudWeightBackingStore
 
 # ============================================================================
@@ -54,72 +56,37 @@ Q_HEADER_FMT    = "!QHHBI"
 Q_HEADER_SIZE   = struct.calcsize(Q_HEADER_FMT)
 QUIC_MAX_MTU    = 1350  # Safe across Starlink CGNAT & 5G GTP-U tunnels
 
-_QRNG = np.random.default_rng(0x505335)
-Q_FEC_MATRIX = _QRNG.integers(1, 256, size=(Q_PARITY_SHARDS, Q_DATA_SHARDS), dtype=np.uint8)
+_QRS = RSCodec(Q_DATA_SHARDS, Q_PARITY_SHARDS, Q_SHARD_BYTES, PAGE_SIZE)
 
 
 def encode_page_quic_fec(page_id: int, page_bytes: bytes) -> List[bytes]:
-    if len(page_bytes) != PAGE_SIZE:
-        raise ValueError(f"Expected {PAGE_SIZE} bytes, got {len(page_bytes)}")
-
-    data_mat = np.frombuffer(page_bytes, dtype=np.uint8).reshape(Q_DATA_SHARDS, Q_SHARD_BYTES)
-    parity_mat = np.zeros((Q_PARITY_SHARDS, Q_SHARD_BYTES), dtype=np.uint8)
-
-    for p in range(Q_PARITY_SHARDS):
-        acc = np.zeros(Q_SHARD_BYTES, dtype=np.uint8)
-        for d in range(Q_DATA_SHARDS):
-            coeff = int(Q_FEC_MATRIX[p, d])
-            shift = coeff & 7
-            mixed = ((data_mat[d] << shift) | (data_mat[d] >> (8 - shift))) ^ coeff
-            acc ^= mixed
-        parity_mat[p] = acc
-
+    shards = _QRS.encode_shards(page_bytes)
+    crc = _QRS.page_crc(page_bytes)
     frames = []
     for idx in range(Q_TOTAL_SHARDS):
         is_parity = 1 if idx >= Q_DATA_SHARDS else 0
-        payload = data_mat[idx].tobytes() if not is_parity else parity_mat[idx - Q_DATA_SHARDS].tobytes()
-        hdr = struct.pack(Q_HEADER_FMT, page_id, idx, Q_TOTAL_SHARDS, is_parity, int(time.monotonic_ns() & 0xFFFFFFFF))
-        frames.append(hdr + payload)
+        hdr = struct.pack(Q_HEADER_FMT, page_id, idx, Q_TOTAL_SHARDS, is_parity, crc)
+        frames.append(hdr + shards[idx].tobytes())
     return frames
 
 
 class QuicShardReassembler:
+    """RS-backed: releases a page only after GF(256) reconstruction
+    AND CRC32 verification. .failed marks a CRC mismatch — the page
+    is withheld, never handed to the bridge."""
     def __init__(self):
-        self.data_shards: Dict[int, np.ndarray] = {}
-        self.parity_shards: Dict[int, np.ndarray] = {}
+        self._rs = RSReassembler(_QRS)
 
-    def add_shard(self, shard_idx: int, is_parity: int, payload: bytes) -> Optional[bytes]:
-        arr = np.frombuffer(payload, dtype=np.uint8)
-        if is_parity:
-            self.parity_shards[shard_idx - Q_DATA_SHARDS] = arr
-        else:
-            self.data_shards[shard_idx] = arr
+    @property
+    def data_shards(self):
+        return {i: s for i, s in self._rs.shards.items() if i < Q_DATA_SHARDS}
 
-        if len(self.data_shards) == Q_DATA_SHARDS:
-            return np.vstack([self.data_shards[i] for i in range(Q_DATA_SHARDS)]).tobytes()
+    @property
+    def failed(self) -> bool:
+        return self._rs.failed
 
-        if len(self.data_shards) + len(self.parity_shards) >= Q_DATA_SHARDS:
-            missing = [i for i in range(Q_DATA_SHARDS) if i not in self.data_shards]
-            avail_p = sorted(self.parity_shards.keys())
-            if len(avail_p) < len(missing):
-                return None
-
-            reconstructed = dict(self.data_shards)
-            for m_idx, p_idx in zip(missing, avail_p):
-                residual = self.parity_shards[p_idx].copy()
-                for d_idx, d_arr in self.data_shards.items():
-                    coeff = int(Q_FEC_MATRIX[p_idx, d_idx])
-                    shift = coeff & 7
-                    residual ^= ((d_arr << shift) | (d_arr >> (8 - shift))) ^ coeff
-
-                coeff = int(Q_FEC_MATRIX[p_idx, m_idx])
-                shift = coeff & 7
-                unxored = residual ^ coeff
-                reconstructed[m_idx] = (unxored >> shift) | (unxored << (8 - shift))
-
-            if len(reconstructed) == Q_DATA_SHARDS:
-                return np.vstack([reconstructed[i] for i in range(Q_DATA_SHARDS)]).tobytes()
-        return None
+    def add_shard(self, shard_idx: int, is_parity: int, payload: bytes, page_crc: int = None) -> Optional[bytes]:
+        return self._rs.add_shard(shard_idx, payload, page_crc)
 
 
 # ============================================================================
@@ -151,9 +118,14 @@ class QuicDMEMClientProtocol(QuicConnectionProtocol):
     def _handle_datagram(self, data: bytes):
         if len(data) < Q_HEADER_SIZE:
             return
-        page_id, shard_idx, _, is_parity, _ = struct.unpack(Q_HEADER_FMT, data[:Q_HEADER_SIZE])
+        page_id, shard_idx, _, is_parity, page_crc = struct.unpack(Q_HEADER_FMT, data[:Q_HEADER_SIZE])
         buf = self.reassembly.setdefault(page_id, QuicShardReassembler())
-        page_bytes = buf.add_shard(shard_idx, is_parity, data[Q_HEADER_SIZE:])
+        page_bytes = buf.add_shard(shard_idx, is_parity, data[Q_HEADER_SIZE:], page_crc)
+
+        if buf.failed:
+            self.prefetcher.crc_failures += 1
+            del self.reassembly[page_id]
+            return
 
         if page_bytes is not None:
             if is_parity == 1 and len(buf.data_shards) < Q_DATA_SHARDS:
