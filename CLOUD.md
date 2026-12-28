@@ -75,6 +75,13 @@ and decompressed. Verified state:
 - One guard added at filing (draft had none): arena base and length
   must be 64 KiB multiples, because hydration rounds fault addresses
   down to 64 KiB and copies a full page — see the file header.
-- Not yet written (named next components, Andy's call): the QUIC +
-  FEC page streamer, and the predictive prefetch policy that loads
-  pages before they fault.
+- The streamer + prefetcher (`shim/cloud_dmem_streamer.py`) was
+  filed 28 Dec 2026 and adjudicated by running it: **prefetcher
+  verified** (66.7% hit rate on its own trace, matching a hand
+  trace); **FEC codec FAILED its own self-test** — it is a
+  single-erasure scheme, not the (56,48) Reed-Solomon claimed, and
+  with 2+ data shards lost it returns silently wrong bytes. Full
+  record in the file header. **Do not wire it into the hydrate path**
+  until the codec is replaced with true GF(256) Reed-Solomon.
+  Still open: that codec fix, the ctypes bridge to the C shim, and
+  the server-side page responder.
