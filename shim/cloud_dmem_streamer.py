@@ -131,6 +131,15 @@ class AIPagePrefetcher:
 
     def observe_and_predict(self, fault_page_id: int) -> List[int]:
         """Updates stride + Markov transition weights and returns ordered prefetch list."""
+        # Adaptive-prefetch guard (28 Dec 2026, draft-supplied wiring):
+        # lookahead_depth == 0 (HOLD dispatch mode, set via the shared
+        # bus by the token-dispatch selector) emits zero speculative
+        # requests. Note the guard appends to history but skips the
+        # Markov transition update below, so transitions stop learning
+        # while depth is 0 — recorded, behaviour as supplied.
+        if self.lookahead_depth <= 0:
+            self.history.append(fault_page_id)
+            return []
         if self.history:
             prev_page = self.history[-1]
             self.transitions[prev_page][fault_page_id] += 1

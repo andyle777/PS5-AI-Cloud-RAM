@@ -47,6 +47,15 @@ from ast_vu_sandbox import execute_sandboxed_vu1_dsl
 
 mcp = FastMCP("triple-ps-unified-gateway")
 
+# Token-dispatch selector (added 28 Dec 2026 from the wiring draft).
+# The tool below PUBLISHES its decision to the shared bus at 0x008;
+# the launcher's watchdog consumes it. This gateway remains
+# filed-but-held (see header) — adding the tool changes nothing
+# about its registration status.
+from token_dispatch_selector import AdaptiveTokenDispatchSelector, TokenTelemetry
+
+_TOKEN_SELECTOR = AdaptiveTokenDispatchSelector()
+
 SHM_BUS_PATH = "/dev/shm/tri_ps_bus"
 SHM_BUS_SIZE = 16 * 1024 * 1024
 VU1_BUS_OFFSET = 0x001000
@@ -153,6 +162,44 @@ def compile_verify_and_dispatch_vu1(
         "scheduled_dsm": best_vu.export_dsm("vu1_mcp_kernel"),
         "simulated_output_0x050": best_vu.data_mem[0x050].tolist(),
     }
+
+@mcp.tool()
+def evaluate_token_dispatch_rate(
+    pending_tokens: int,
+    mean_token_entropy: float,
+    draft_accept_ratio: float,
+    kv_cache_free_ratio: float,
+    rlm_reflection_lock: bool = False,
+    failover_tier_id: int = 0,
+    shm_path: str = SHM_BUS_PATH,
+) -> Dict[str, Any]:
+    tel = TokenTelemetry(
+        pending_tokens=pending_tokens,
+        mean_token_entropy=mean_token_entropy,
+        draft_accept_ratio=draft_accept_ratio,
+        kv_cache_free_ratio=kv_cache_free_ratio,
+        rlm_reflection_lock=rlm_reflection_lock,
+        failover_tier_id=failover_tier_id,
+    )
+    decision = _TOKEN_SELECTOR.evaluate(tel)
+
+    if os.path.exists(shm_path):
+        fd = os.open(shm_path, os.O_RDWR)
+        try:
+            bus = mmap.mmap(fd, SHM_BUS_SIZE)
+            struct.pack_into(
+                "<II",
+                bus,
+                0x008,
+                int(decision["dispatch_mode_id"]),
+                int(decision["recommended_dmem_prefetch_pages"]),
+            )
+            bus.flush()
+            bus.close()
+        finally:
+            os.close(fd)
+
+    return decision
 
 @mcp.tool()
 def read_tri_ps_bus_slice(

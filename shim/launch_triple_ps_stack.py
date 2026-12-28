@@ -83,10 +83,20 @@ def init_tri_ps_shared_bus(shm_path: str = SHM_BUS_PATH) -> tuple[int, mmap.mmap
 
     fd = os.open(shm_path, os.O_RDWR)
     bus = mmap.mmap(fd, SHM_BUS_SIZE)
-    struct.pack_into("<II", bus, 0, 0, int(FailoverTier.TIER_0_CLOUD_QUIC))
+    # Bus header layout: stage@0x000, tier@0x004 (bit31 = manual lock),
+    # dispatch_mode@0x008, prefetch_pages@0x00C (token-dispatch wiring,
+    # 28 Dec 2026). Default: SPECULATIVE_BURST(2), lookahead 4 pages.
+    struct.pack_into("<IIII", bus, 0, 0, int(FailoverTier.TIER_0_CLOUD_QUIC), 2, 4)
     bus.flush()
     return fd, bus
 
+
+DISPATCH_MODE_NAMES = {
+    0: "HOLD",
+    1: "SINGLE_TOKEN",
+    2: "SPECULATIVE_BURST",
+    3: "CONTINUOUS_STREAM",
+}
 
 async def link_health_watchdog(
     drive: VirtualBluRayDrive,
@@ -94,7 +104,7 @@ async def link_health_watchdog(
     evictor: DMEMSlidingWindowEvictor,
     shm_bus: mmap.mmap,
     stop_event: asyncio.Event,
-    interval_sec: float = 3.0,
+    interval_sec: float = 0.5,
 ):
     while not stop_event.is_set():
         try:
@@ -105,14 +115,10 @@ async def link_health_watchdog(
 
         total_events = prefetcher.cache_hits + prefetcher.cache_misses
         hit_rate = (prefetcher.cache_hits / total_events * 100.0) if total_events else 0.0
+        est_loss = (prefetcher.fec_recoveries / max(total_events, 1)) * 0.12
 
-        est_loss = (
-            prefetcher.fec_recoveries / max(total_events, 1)
-        ) * 0.12
-
-        # Respect manual FailoverTier lock set by the Muse agent via
-        # set_failover_tier() (bit 31 of the tier word, 0x80000000).
-        raw_tier = struct.unpack_from("<I", shm_bus, 4)[0]
+        # 1. Failover tier (respecting the 0x80000000 manual lock)
+        raw_tier = struct.unpack_from("<I", shm_bus, 0x004)[0]
         if raw_tier & 0x80000000:
             tier = FailoverTier(raw_tier & ~0x80000000)
             drive.current_tier = tier
@@ -123,14 +129,22 @@ async def link_health_watchdog(
                 packet_loss=est_loss,
                 link_up=drive.cloud_healthy,
             )
-            struct.pack_into("<I", shm_bus, 4, int(tier))
+            struct.pack_into("<I", shm_bus, 0x004, int(tier))
+
+        # 2. Token-dispatch prefetch wiring: bus 0x00C -> lookahead_depth
+        dispatch_mode_id, rec_pages = struct.unpack_from("<II", shm_bus, 0x008)
+        clamped_depth = max(0, min(int(rec_pages), 16))
+        if tier >= FailoverTier.TIER_2_BASELINE_ISO:
+            clamped_depth = 0  # Suppress network prefetching when offline/degraded
+
+        prefetcher.lookahead_depth = clamped_depth
+        mode_label = DISPATCH_MODE_NAMES.get(dispatch_mode_id, f"MODE_{dispatch_mode_id}")
 
         resident_mb = (len(evictor.lru) * PAGE_SIZE) / (1024 * 1024)
         print(
-            f"[Stack Telemetry] Tier={tier.name} | "
-            f"DMEM Resident={resident_mb:.1f} MiB (Evicted={evictor.evicted_count}) | "
-            f"Prefetch Hit={hit_rate:.1f}% ({prefetcher.cache_hits}/{total_events}) | "
-            f"FEC Saved={prefetcher.fec_recoveries} | CoW Dirty Sectors={len(drive.cow_sectors)}"
+            f"[Stack Telemetry] Tier={tier.name} | Dispatch={mode_label} | "
+            f"PrefetchDepth={prefetcher.lookahead_depth} pages ({prefetcher.lookahead_depth * 64} KiB) | "
+            f"DMEM={resident_mb:.1f} MiB | Hit={hit_rate:.1f}% | FEC={prefetcher.fec_recoveries}"
         )
 
 
