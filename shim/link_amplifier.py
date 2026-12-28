@@ -34,9 +34,14 @@
 #      CORRECTED, then superseded by the drafter's explicit
 #      succeeded-flag form (equivalent semantics, no else trap).
 #      The LOCK_SH reader helper is now filed alongside the writer;
-#      the watchdog-side consumer remains the open integration step. — the watchdog-side
-#      seqlock reader + amplifier cap consumption remains the open
-#      integration step (offered by the drafter, at Andy's tap).
+#      the watchdog-side consumer remains the open integration step.
+#   4. Watchdog integration CLOSED (29 Dec 2026, Andy's tap —
+#      Self-Upgrade Programme staged set): the launcher's
+#      link_health_watchdog now consumes this block's
+#      prefetch_pages as a cap via read_from_shared_bus()
+#      (fail-closed at 0 on an invalid/absent snapshot), so catch
+#      3's open step is landed. The per-process seq caveat in
+#      catch 1 stands unchanged.
 import asyncio
 import fcntl
 import mmap

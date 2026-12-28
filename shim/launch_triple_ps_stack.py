@@ -45,6 +45,23 @@
 #   (the Triple-PlayStation PoC's bus.py is a vector store; the VU1
 #   MCP draft invented another). One layout must win before anything
 #   else reads this bus.
+#   WATCHDOG AMPLIFIER-CAP PATCH APPLIED (29 Dec 2026, Andy's tap —
+#   Self-Upgrade Programme staged set): the watchdog now consumes
+#   the Link Amplifier's published prefetch cap through the filed
+#   seqlock reader (UniversalLinkAmplifier.read_from_shared_bus),
+#   and the effective prefetch depth is min(selector depth, cap).
+#   Cap read failure fails CLOSED (cap = 0) and is logged, per the
+#   staged spec. Two scoping notes, recorded plainly: (1) the staged
+#   spec's "bus block 0x014" is the amplifier block's sequence field;
+#   the cap itself is the block's prefetch_pages payload field,
+#   read only via the seqlock reader, never by raw offset. (2) The
+#   launcher-header reads (tier@0x004, dispatch@0x008) are NOT part
+#   of the amplifier's seqlock block (0x010-0x027) — they are this
+#   watchdog's own header, single-writer, and remain direct reads;
+#   the seqlock reader covers the amplifier block only. Consequence
+#   of failing closed: until the amplifier's first sync publishes a
+#   snapshot, network prefetch depth is 0 (the Tier>=2 suppression
+#   already behaved this way for the offline case).
 import argparse
 import asyncio
 import ctypes
@@ -63,6 +80,7 @@ from cloud_dmem_streamer import (
 from ps5_uffd_bridge import CloudDMEMBridge
 from bd_virtual_drive import VirtualBluRayDrive, FailoverTier
 from nbd_bd_server import DMEMSlidingWindowEvictor, NBDBluRayServer
+from link_amplifier import UniversalLinkAmplifier
 
 try:
     from aioquic.asyncio import connect as quic_connect
@@ -105,6 +123,7 @@ async def link_health_watchdog(
     shm_bus: mmap.mmap,
     stop_event: asyncio.Event,
     interval_sec: float = 0.5,
+    amplifier: Optional[UniversalLinkAmplifier] = None,
 ):
     while not stop_event.is_set():
         try:
@@ -131,9 +150,23 @@ async def link_health_watchdog(
             )
             struct.pack_into("<I", shm_bus, 0x004, int(tier))
 
-        # 2. Token-dispatch prefetch wiring: bus 0x00C -> lookahead_depth
+        # 2. Token-dispatch prefetch wiring: bus 0x00C -> lookahead_depth,
+        #    capped by the Link Amplifier's published page cap, read via
+        #    the filed seqlock reader (29 Dec 2026 patch — see header).
         dispatch_mode_id, rec_pages = struct.unpack_from("<II", shm_bus, 0x008)
-        clamped_depth = max(0, min(int(rec_pages), 16))
+        selector_depth = max(0, min(int(rec_pages), 16))
+
+        amp_cap = 0
+        amp_state = amplifier.read_from_shared_bus() if amplifier is not None else None
+        if amp_state is None:
+            print(
+                "[Stack Telemetry] WARNING: amplifier cap unavailable "
+                "(no valid seqlock snapshot) — prefetch cap fails closed at 0"
+            )
+        else:
+            amp_cap = max(0, int(amp_state["prefetch_pages"]))
+
+        clamped_depth = min(selector_depth, amp_cap)
         if tier >= FailoverTier.TIER_2_BASELINE_ISO:
             clamped_depth = 0  # Suppress network prefetching when offline/degraded
 
@@ -144,7 +177,7 @@ async def link_health_watchdog(
         print(
             f"[Stack Telemetry] Tier={tier.name} | Dispatch={mode_label} | "
             f"PrefetchDepth={prefetcher.lookahead_depth} pages ({prefetcher.lookahead_depth * 64} KiB) | "
-            f"DMEM={resident_mb:.1f} MiB | Hit={hit_rate:.1f}% | FEC={prefetcher.fec_recoveries}"
+            f"AmpCap={amp_cap} | DMEM={resident_mb:.1f} MiB | Hit={hit_rate:.1f}% | FEC={prefetcher.fec_recoveries}"
         )
 
 
@@ -232,8 +265,9 @@ async def boot_triple_ps_stack(args: argparse.Namespace):
     print(f"[5/5] Linux NBD Optical Server listening on {args.nbd_sock}")
     print(f"\nAttach as /dev/nbd0 with:\n  sudo nbd-client -N ps3_bd -b 2048 -unix {args.nbd_sock} /dev/nbd0\n")
 
+    amplifier = UniversalLinkAmplifier(shm_bus_path=args.shm_bus)
     watchdog_task = asyncio.create_task(
-        link_health_watchdog(drive, prefetcher, evictor, shm_bus, stop_event)
+        link_health_watchdog(drive, prefetcher, evictor, shm_bus, stop_event, amplifier=amplifier)
     )
 
     await stop_event.wait()
@@ -252,6 +286,7 @@ async def boot_triple_ps_stack(args: argparse.Namespace):
         udp_transport.close()
 
     drive.close()
+    amplifier.close()
     arena_mmap.close()
     shm_bus.close()
     os.close(shm_fd)
