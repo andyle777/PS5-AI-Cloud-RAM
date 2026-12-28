@@ -83,7 +83,8 @@ and decompressed. Verified state:
   with 2+ data shards lost it returns silently wrong bytes. Full
   record in the file header. **Do not wire it into the hydrate path**
   until the codec is replaced with true GF(256) Reed-Solomon.
-  Still open: that codec fix, and the server-side page responder.
+  Still open at that point: the codec fix, and the server-side
+  page responder.
 - The ctypes bridge (`shim/ps5_uffd_bridge.py` + the
   `ps5_poll_uffd_fault` helper appended to the C shim) was filed
   28 Dec 2026 and verified to the syscall boundary: the .so builds
@@ -96,3 +97,34 @@ and decompressed. Verified state:
   it hydrates whatever the streamer hands it, with no integrity
   check, so it stays unwired live until the codec fix + a real
   per-page CRC land.
+
+## The stack as filed (28 Dec 2026, evening)
+
+All components are in `shim/`, each carrying its own adjudication
+header with the evidence:
+
+- `cloud_dmem_streamer.py` — UDP transport + prefetcher (prefetcher
+  verified; codec single-erasure, silent corruption at 2+ losses).
+- `cloud_dmem_server.py` — page responder. In-process end-to-end
+  (server encode chained into client reassembly, 20 pages per run):
+  **0% loss → 20/20 exact; 2% → 13 exact / 7 corrupt; 8% → 1 exact /
+  18 corrupt / 1 missing.** The draft's "reconstructs every page
+  cleanly at 8%" does not survive contact with its own code.
+- `ps5_uffd_bridge.py` + `ps5_cloud_dmem.c` — verified to the syscall
+  boundary; EEXIST contention patch applied and unit-tested; the C
+  hydrate now surfaces both UFFDIO_COPY result channels.
+- `quic_dmem_transport.py` — aioquic API surface verified against
+  1.10.0; inherits the codec defect (AEAD authenticates datagrams,
+  not reconstructions).
+- `quic_0rtt_tickets.py` — ticket stores sound; the draft's config
+  wiring does not match aioquic 1.10.0 (callbacks belong to
+  serve()/connect(); client resumes via configuration.session_ticket)
+  and its pickle-to-/dev/shm persistence is a code-execution surface
+  — both flagged in the file, neither folded in silently.
+- `test_cloud_dmem_worker.py`, `test_uffd_contention.py` — filed for
+  a capable host; both are gated here (userfaultfd EPERM; UDP sends
+  denied by the sandbox — each proven separately).
+
+**The one gate for the whole stack:** replace the rotate/XOR codec
+with true GF(256) Reed-Solomon and verify a real per-page CRC before
+hydration. Everything else is built; that is the load-bearing fix.

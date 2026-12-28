@@ -34,6 +34,7 @@
 #   corrupt pages is worse than one that stalls.
 import asyncio
 import ctypes
+import errno
 import mmap
 import os
 from typing import Dict, Set
@@ -107,6 +108,12 @@ class CloudDMEMBridge:
         )
         if rc < 0:
             err = ctypes.get_errno()
+            # EEXIST: a concurrent fault on the same 64 KiB page already
+            # hydrated it (multi-threaded contention patch, 28 Dec 2026 —
+            # the C shim now surfaces EEXIST from either the ioctl errno
+            # or the uffdio_copy.copy field; see ps5_cloud_dmem.c).
+            if err == errno.EEXIST:
+                return
             raise OSError(err, f"UFFDIO_COPY failed at 0x{fault_page_addr:X}: {os.strerror(err)}")
 
     def _on_uffd_readable(self):

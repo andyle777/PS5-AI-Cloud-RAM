@@ -63,7 +63,19 @@ int ps5_register_cloud_dmem_arena(void *dmem_virt_base, size_t arena_len) {
     return uffd; // Poll this fd on a network thread to hydrate pages from AI Cloud over 5G/Starlink
 }
 
-// Hydrates a missing 64 KiB dmem page once received & decompressed from the AI Cloud
+// Hydrates a missing 64 KiB dmem page once received & decompressed from the AI Cloud.
+//
+// Return contract (hardened 28 Dec 2026, Samus — the contention draft
+// exposed this): UFFDIO_COPY reports per-operation results in TWO
+// channels — the ioctl return value (-1 + errno) and the struct's
+// `copy` field (bytes copied, or a negative -errno such as -EEXIST
+// when the page is already mapped). The original draft returned the
+// ioctl result alone and discarded the copy field, so a copy-field
+// error would have read as success. This version surfaces both:
+// returns 0 only when the full 64 KiB landed; -1 with errno set
+// otherwise (EEXIST from either channel; EIO on a short copy, which
+// is failed loudly rather than silently — a short copy in this design
+// means a mid-block race the caller must hear about).
 int ps5_hydrate_cloud_dmem_page(int uffd, uintptr_t fault_page_addr, const void *decompressed_64k) {
     struct uffdio_copy copy = {
         .dst  = fault_page_addr & ~(PS5_CLOUD_PAGE_SIZE - 1),
@@ -71,7 +83,18 @@ int ps5_hydrate_cloud_dmem_page(int uffd, uintptr_t fault_page_addr, const void 
         .len  = PS5_CLOUD_PAGE_SIZE,
         .mode = 0
     };
-    return ioctl(uffd, UFFDIO_COPY, &copy);
+    if (ioctl(uffd, UFFDIO_COPY, &copy) < 0) {
+        return -1; // errno set by the ioctl itself
+    }
+    if (copy.copy < 0) {
+        errno = (int)-copy.copy;
+        return -1;
+    }
+    if ((uint64_t)copy.copy != PS5_CLOUD_PAGE_SIZE) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
 }
 
 /*
