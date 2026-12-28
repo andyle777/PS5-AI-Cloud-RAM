@@ -39,6 +39,10 @@ Full table and the verified arithmetic: [SPEC.md](SPEC.md).
 How the spec is emulated in the harness: [EMULATION.md](EMULATION.md).
 The seat in Cell-DNA: [SEAT.md](SEAT.md).
 The combined references: [REFERENCES.md](REFERENCES.md).
+The real machine's pool mechanics (dmem vs Flexible Memory, the
+two-step allocate→map API, page sizes): [DMEM.md](DMEM.md).
+And the emulation made executable — a Linux host shim for the dmem
+API, compiled and verified: [SHIM.md](SHIM.md).
 
 ## The seat
 
