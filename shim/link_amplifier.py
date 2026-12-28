@@ -31,7 +31,10 @@
 #      store reordering. The hedge drain arrived with a proven
 #      while/else defect (raised a dead primary's exception after
 #      the hedge succeeded) — corrected inline at the drain, marked
-#      CORRECTED. Nothing yet READS the 0x010 block — the watchdog-side
+#      CORRECTED, then superseded by the drafter's explicit
+#      succeeded-flag form (equivalent semantics, no else trap).
+#      The LOCK_SH reader helper is now filed alongside the writer;
+#      the watchdog-side consumer remains the open integration step. — the watchdog-side
 #      seqlock reader + amplifier cap consumption remains the open
 #      integration step (offered by the drafter, at Andy's tap).
 import asyncio
@@ -43,7 +46,7 @@ import time
 from dataclasses import dataclass
 from enum import IntEnum
 from functools import wraps
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple  # Any restored (Samus): the reader helper annotates Dict[str, Any]; the hardened draft's import line dropped it — collection failed on it
 
 class LinkMedium(IntEnum):
     FIBER_ETHERNET = 0
@@ -200,6 +203,29 @@ class UniversalLinkAmplifier:
         finally:
             fcntl.flock(self._shm_fd, fcntl.LOCK_UN)
 
+    def read_from_shared_bus(self) -> Optional[Dict[str, Any]]:
+        """Cross-process reader matching sync_to_shared_bus(): LOCK_SH + even-seq check."""
+        bus = self._ensure_shm_mapped()
+        if bus is None or self._shm_fd is None:
+            return None
+        fcntl.flock(self._shm_fd, fcntl.LOCK_SH)
+        try:
+            magic, seq1, med_id, prefetch, rtt_us, jitter_us = struct.unpack_from(
+                AMP_SHM_FMT, bus, AMP_SHM_OFFSET
+            )
+            seq2 = struct.unpack_from("<I", bus, AMP_SHM_OFFSET + 4)[0]
+            if magic != AMP_SHM_MAGIC or (seq1 & 1) != 0 or seq1 != seq2:
+                return None
+            return {
+                "seq": seq1,
+                "medium": LinkMedium(med_id).name,
+                "prefetch_pages": prefetch,
+                "ewma_rtt_ms": rtt_us / 1000.0,
+                "ewma_jitter_ms": jitter_us / 1000.0,
+            }
+        finally:
+            fcntl.flock(self._shm_fd, fcntl.LOCK_UN)
+
     def close(self):
         if self._shm_mmap is not None:
             self._shm_mmap.close()
@@ -233,9 +259,11 @@ class UniversalLinkAmplifier:
                         else:
                             hedged = asyncio.create_task(fn(*args, **kwargs))
                             pending = {primary, hedged}
-                            last_exc: Optional[BaseException] = None
+                            succeeded = False
                             res = None
-                            while pending:
+                            last_exc: Optional[BaseException] = None
+
+                            while pending and not succeeded:
                                 done_set, pending = await asyncio.wait(
                                     pending, return_when=asyncio.FIRST_COMPLETED
                                 )
@@ -243,18 +271,13 @@ class UniversalLinkAmplifier:
                                     exc = finished.exception()
                                     if exc is None:
                                         res = finished.result()
+                                        succeeded = True
                                         for p in pending:
                                             p.cancel()
-                                        pending.clear()
                                         break
                                     last_exc = exc
-                            # CORRECTED (Samus, 28 Dec 2026): the draft's
-                            # while/else raised last_exc unconditionally
-                            # when the loop exited via pending.clear() —
-                            # proven to raise the primary's exception
-                            # even when the hedge SUCCEEDED. Raise only
-                            # when no task produced a result.
-                            if res is None and last_exc is not None:
+
+                            if not succeeded and last_exc is not None:
                                 raise last_exc
                     else:
                         res = await fn(*args, **kwargs)

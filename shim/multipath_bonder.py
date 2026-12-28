@@ -13,18 +13,19 @@
 #   Per-interface construction failures are now swallowed per-NIC
 #   (an absent/unprivileged interface no longer aborts the bonder).
 #   FROZEN PATCH (28 Dec 2026): native keyed BLAKE2s (key must be
-#   <= 32 B — blake2s limit; longer keys raise ValueError), sliding
-#   replay floor on eviction, and striped sends reroute to backup
-#   NICs on OSError instead of dropping the shard. Caveat recorded:
-#   the floor advances on FIFO eviction order, which under sprayed
-#   out-of-order delivery is arrival order, not page order — a
-#   legitimately late shard behind the floor is dropped by design;
-#   RS parity absorbs that loss. The draft prose mentions an
-#   (epoch, page_id) pair; the code carries no epoch field.
+#   <= 32 B — blake2s limit; longer keys raise ValueError), and
+#   striped sends reroute to backup NICs on OSError.
+#   FINAL PATCH (28 Dec 2026): the eviction-driven replay floor was
+#   replaced by a session epoch + sliding window
+#   (max_seen_page_id - 128) — the wire format gains a 4-byte epoch
+#   prefix inside the authenticated frame, stripped before the
+#   payload reaches the consumer. Wire-incompatible with the
+#   pre-epoch format by design; both ends run this class.
 #   Send path still untestable here (UDP sandbox); the tag adds
 #   8 B per datagram, inside the 1,383 B packet budget.
 import asyncio
 import hashlib
+import os
 import hmac
 import socket
 import struct
@@ -55,11 +56,14 @@ class LinuxMultipathBonder:
 
         self._seen_shards: OrderedDict[Tuple[int, int], bool] = OrderedDict()
         self._max_seen = 8192
-        # Sliding replay floor (frozen patch, 28 Dec 2026). NOTE: the
-        # supplied fragment referenced this attribute without
-        # initializing it; added here — without it the first verified
-        # packet raises AttributeError.
-        self._replay_floor_page_id: int = 0
+        # Session epoch + sliding replay window (final patch,
+        # 28 Dec 2026): the floor is derived from the highest page
+        # seen, not from eviction, so delayed same-page shards and
+        # out-of-order bursts survive; only pages more than
+        # _replay_window behind the maximum are rejected.
+        self.session_epoch: int = int.from_bytes(os.urandom(4), "big")
+        self._max_seen_page_id: int = 0
+        self._replay_window: int = 128
 
         for iface in interfaces:
             try:
@@ -75,20 +79,25 @@ class LinuxMultipathBonder:
                 continue
 
     def _sign_packet(self, payload: bytes) -> bytes:
-        tag = hashlib.blake2s(payload, key=self.auth_key, digest_size=AUTH_TAG_BYTES).digest()
-        return payload + tag
+        framed = struct.pack("!I", self.session_epoch) + payload
+        tag = hashlib.blake2s(framed, key=self.auth_key, digest_size=AUTH_TAG_BYTES).digest()
+        return framed + tag
 
     def _verify_and_dedup(self, raw_pkt: bytes) -> Optional[bytes]:
-        if len(raw_pkt) < 18 + AUTH_TAG_BYTES:
+        if len(raw_pkt) < 4 + 18 + AUTH_TAG_BYTES:
             return None
-        body, recv_tag = raw_pkt[:-AUTH_TAG_BYTES], raw_pkt[-AUTH_TAG_BYTES:]
-        expected_tag = hashlib.blake2s(body, key=self.auth_key, digest_size=AUTH_TAG_BYTES).digest()
-        if not hmac.compare_digest(recv_tag, expected_tag):
+        framed, recv_tag = raw_pkt[:-AUTH_TAG_BYTES], raw_pkt[-AUTH_TAG_BYTES:]
+        expected = hashlib.blake2s(framed, key=self.auth_key, digest_size=AUTH_TAG_BYTES).digest()
+        if not hmac.compare_digest(recv_tag, expected):
             return None
 
-        page_id, shard_idx = struct.unpack_from("!QH", body, 0)
-        # Reject stale/replayed page_ids behind the sliding replay floor
-        if page_id < self._replay_floor_page_id:
+        epoch, page_id, shard_idx = struct.unpack_from("!IQH", framed, 0)
+        if epoch != self.session_epoch:
+            return None
+
+        # Sliding replay window: allows out-of-order & delayed shards of live pages
+        replay_floor = max(0, self._max_seen_page_id - self._replay_window)
+        if page_id < replay_floor:
             return None
 
         key = (page_id, shard_idx)
@@ -96,15 +105,23 @@ class LinuxMultipathBonder:
             return None
 
         self._seen_shards[key] = True
+        if page_id > self._max_seen_page_id:
+            self._max_seen_page_id = page_id
         if len(self._seen_shards) > self._max_seen:
-            evicted_pid, _ = self._seen_shards.popitem(last=False)[0]
-            if evicted_pid + 1 > self._replay_floor_page_id:
-                self._replay_floor_page_id = evicted_pid + 1
-        return body
+            self._seen_shards.popitem(last=False)
+
+        # Strip 4-byte epoch prefix and return original shard payload
+        return framed[4:]
 
     def attach_to_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
         for iface, sock in self.sockets.items():
+            # Skip dead sockets (fileno < 0): a NIC that died after
+            # construction must not abort attach — the send path's
+            # reroute handles it. (Regression suite Case 3 caught
+            # this: add_reader(-1) raises ValueError.)
+            if sock.fileno() < 0:
+                continue
             loop.add_reader(sock.fileno(), self._on_readable, iface, sock)
 
     def _on_readable(self, iface: str, sock: socket.socket):
@@ -151,7 +168,10 @@ class LinuxMultipathBonder:
 
     def close(self):
         for _, sock in self.sockets.items():
-            if self._loop is not None:
+            if self._loop is not None and sock.fileno() >= 0:
                 self._loop.remove_reader(sock.fileno())
-            sock.close()
+            try:
+                sock.close()
+            except OSError:
+                pass
         self.sockets.clear()
