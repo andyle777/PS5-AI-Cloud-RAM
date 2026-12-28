@@ -227,6 +227,10 @@ def get_amplified_link_profile() -> Dict[str, Any]:
 def set_link_amplifier_profile(medium_name: str) -> Dict[str, Any]:
     medium = LinkMedium[medium_name.upper()]
     _AMPLIFIER.active_medium = medium
+    # Lock the manual profile (fix, 28 Dec 2026): without
+    # manual_lock=True the next detect_active_interface() call
+    # silently overwrites the operator's chosen medium.
+    _AMPLIFIER.manual_lock = True
     _AMPLIFIER.sync_to_shared_bus()
     prof = _AMPLIFIER.current_profile()
     return {
