@@ -12,6 +12,15 @@
 #   dropped, and the HMAC tag verifies over the full packet body.
 #   Per-interface construction failures are now swallowed per-NIC
 #   (an absent/unprivileged interface no longer aborts the bonder).
+#   FROZEN PATCH (28 Dec 2026): native keyed BLAKE2s (key must be
+#   <= 32 B — blake2s limit; longer keys raise ValueError), sliding
+#   replay floor on eviction, and striped sends reroute to backup
+#   NICs on OSError instead of dropping the shard. Caveat recorded:
+#   the floor advances on FIFO eviction order, which under sprayed
+#   out-of-order delivery is arrival order, not page order — a
+#   legitimately late shard behind the floor is dropped by design;
+#   RS parity absorbs that loss. The draft prose mentions an
+#   (epoch, page_id) pair; the code carries no epoch field.
 #   Send path still untestable here (UDP sandbox); the tag adds
 #   8 B per datagram, inside the 1,383 B packet budget.
 import asyncio
@@ -46,6 +55,11 @@ class LinuxMultipathBonder:
 
         self._seen_shards: OrderedDict[Tuple[int, int], bool] = OrderedDict()
         self._max_seen = 8192
+        # Sliding replay floor (frozen patch, 28 Dec 2026). NOTE: the
+        # supplied fragment referenced this attribute without
+        # initializing it; added here — without it the first verified
+        # packet raises AttributeError.
+        self._replay_floor_page_id: int = 0
 
         for iface in interfaces:
             try:
@@ -61,25 +75,31 @@ class LinuxMultipathBonder:
                 continue
 
     def _sign_packet(self, payload: bytes) -> bytes:
-        tag = hmac.new(self.auth_key, payload, hashlib.blake2s).digest()[:AUTH_TAG_BYTES]
+        tag = hashlib.blake2s(payload, key=self.auth_key, digest_size=AUTH_TAG_BYTES).digest()
         return payload + tag
 
     def _verify_and_dedup(self, raw_pkt: bytes) -> Optional[bytes]:
         if len(raw_pkt) < 18 + AUTH_TAG_BYTES:
             return None
         body, recv_tag = raw_pkt[:-AUTH_TAG_BYTES], raw_pkt[-AUTH_TAG_BYTES:]
-        expected_tag = hmac.new(self.auth_key, body, hashlib.blake2s).digest()[:AUTH_TAG_BYTES]
+        expected_tag = hashlib.blake2s(body, key=self.auth_key, digest_size=AUTH_TAG_BYTES).digest()
         if not hmac.compare_digest(recv_tag, expected_tag):
             return None
 
         page_id, shard_idx = struct.unpack_from("!QH", body, 0)
+        # Reject stale/replayed page_ids behind the sliding replay floor
+        if page_id < self._replay_floor_page_id:
+            return None
+
         key = (page_id, shard_idx)
         if key in self._seen_shards:
             return None
 
         self._seen_shards[key] = True
         if len(self._seen_shards) > self._max_seen:
-            self._seen_shards.popitem(last=False)
+            evicted_pid, _ = self._seen_shards.popitem(last=False)[0]
+            if evicted_pid + 1 > self._replay_floor_page_id:
+                self._replay_floor_page_id = evicted_pid + 1
         return body
 
     def attach_to_loop(self, loop: asyncio.AbstractEventLoop):
@@ -110,16 +130,24 @@ class LinuxMultipathBonder:
             return
 
         active_nics = list(self.sockets.items())
-        num_links = len(active_nics)
-
         for idx, pkt in enumerate(shards):
             signed = self._sign_packet(pkt)
-            targets = active_nics if (duplicate_all or idx >= data_shard_count) else [active_nics[idx % num_links]]
-            for iface, sock in targets:
-                try:
-                    await self._loop.sock_sendto(sock, signed, self.remote_addr)
-                except OSError:
-                    self.nic_errors[iface] = self.nic_errors.get(iface, 0) + 1
+            if duplicate_all or idx >= data_shard_count:
+                for iface, sock in active_nics:
+                    try:
+                        await self._loop.sock_sendto(sock, signed, self.remote_addr)
+                    except OSError:
+                        self.nic_errors[iface] = self.nic_errors.get(iface, 0) + 1
+            else:
+                # Try primary striped NIC first; reroute across backups on failure
+                start = idx % len(active_nics)
+                ordered = active_nics[start:] + active_nics[:start]
+                for iface, sock in ordered:
+                    try:
+                        await self._loop.sock_sendto(sock, signed, self.remote_addr)
+                        break
+                    except OSError:
+                        self.nic_errors[iface] = self.nic_errors.get(iface, 0) + 1
 
     def close(self):
         for _, sock in self.sockets.items():

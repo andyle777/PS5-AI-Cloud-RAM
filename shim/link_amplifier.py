@@ -26,10 +26,16 @@
 #      the successful one also sits in done_set; the loop then
 #      waits on the remaining pending set and can raise despite a
 #      success in hand. Iterate done_set for a success first.
-#   3. Nothing yet READS the 0x010 block — the watchdog-side
+#   3. Frozen-patch round (28 Dec 2026): sync is now a 3-step
+#      flock commit (odd -> payload -> even), addressing ARM64
+#      store reordering. The hedge drain arrived with a proven
+#      while/else defect (raised a dead primary's exception after
+#      the hedge succeeded) — corrected inline at the drain, marked
+#      CORRECTED. Nothing yet READS the 0x010 block — the watchdog-side
 #      seqlock reader + amplifier cap consumption remains the open
 #      integration step (offered by the drafter, at Andy's tap).
 import asyncio
+import fcntl
 import mmap
 import os
 import struct
@@ -168,19 +174,31 @@ class UniversalLinkAmplifier:
             return None
 
     def sync_to_shared_bus(self):
+        """3-step cross-process commit (odd seq -> payload -> even seq) under fcntl.flock."""
         bus = self._ensure_shm_mapped()
-        if bus is None:
+        if bus is None or self._shm_fd is None:
             return
         prof = self.current_profile()
-        self._seq = (self._seq + 1) & 0xFFFFFFFF
-        struct.pack_into("<II", bus, AMP_SHM_OFFSET, AMP_SHM_MAGIC, self._seq)
-        self._seq = (self._seq + 1) & 0xFFFFFFFF
-        struct.pack_into(
-            AMP_SHM_FMT, bus, AMP_SHM_OFFSET,
-            AMP_SHM_MAGIC, self._seq, int(self.effective_medium),
-            prof.recommended_prefetch_pages,
-            int(self.ewma_rtt_ms * 1000.0), int(self.ewma_jitter_ms * 1000.0),
-        )
+        fcntl.flock(self._shm_fd, fcntl.LOCK_EX)
+        try:
+            # 1. Publish odd sequence (write in progress)
+            self._seq = (self._seq + 1) & 0xFFFFFFFF
+            struct.pack_into("<II", bus, AMP_SHM_OFFSET, AMP_SHM_MAGIC, self._seq)
+            # 2. Write payload fields before publishing even sequence
+            struct.pack_into(
+                "<IIII",
+                bus,
+                AMP_SHM_OFFSET + 8,
+                int(self.effective_medium),
+                prof.recommended_prefetch_pages,
+                int(self.ewma_rtt_ms * 1000.0),
+                int(self.ewma_jitter_ms * 1000.0),
+            )
+            # 3. Publish even sequence (consistent snapshot)
+            self._seq = (self._seq + 1) & 0xFFFFFFFF
+            struct.pack_into("<I", bus, AMP_SHM_OFFSET + 4, self._seq)
+        finally:
+            fcntl.flock(self._shm_fd, fcntl.LOCK_UN)
 
     def close(self):
         if self._shm_mmap is not None:
@@ -215,19 +233,29 @@ class UniversalLinkAmplifier:
                         else:
                             hedged = asyncio.create_task(fn(*args, **kwargs))
                             pending = {primary, hedged}
+                            last_exc: Optional[BaseException] = None
                             res = None
                             while pending:
                                 done_set, pending = await asyncio.wait(
                                     pending, return_when=asyncio.FIRST_COMPLETED
                                 )
-                                winner = next(iter(done_set))
-                                if winner.exception() is None:
-                                    res = winner.result()
-                                    for p in pending:
-                                        p.cancel()
-                                    break
-                                if not pending:
-                                    raise winner.exception()
+                                for finished in done_set:
+                                    exc = finished.exception()
+                                    if exc is None:
+                                        res = finished.result()
+                                        for p in pending:
+                                            p.cancel()
+                                        pending.clear()
+                                        break
+                                    last_exc = exc
+                            # CORRECTED (Samus, 28 Dec 2026): the draft's
+                            # while/else raised last_exc unconditionally
+                            # when the loop exited via pending.clear() —
+                            # proven to raise the primary's exception
+                            # even when the hedge SUCCEEDED. Raise only
+                            # when no task produced a result.
+                            if res is None and last_exc is not None:
+                                raise last_exc
                     else:
                         res = await fn(*args, **kwargs)
 
