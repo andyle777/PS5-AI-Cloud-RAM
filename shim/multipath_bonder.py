@@ -55,7 +55,7 @@ class LinuxMultipathBonder:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
         self._seen_shards: OrderedDict[Tuple[int, int], bool] = OrderedDict()
-        self._max_seen = 8192
+        self._max_seen = 16384  # > 128 pages x 74 shards (9,472): no in-window shard is ever evicted early
         # Session epoch + sliding replay window (final patch,
         # 28 Dec 2026): the floor is derived from the highest page
         # seen, not from eviction, so delayed same-page shards and
@@ -168,10 +168,9 @@ class LinuxMultipathBonder:
 
     def close(self):
         for _, sock in self.sockets.items():
-            if self._loop is not None and sock.fileno() >= 0:
-                self._loop.remove_reader(sock.fileno())
-            try:
+            fd = sock.fileno()
+            if self._loop is not None and fd >= 0:
+                self._loop.remove_reader(fd)
+            if fd >= 0:
                 sock.close()
-            except OSError:
-                pass
         self.sockets.clear()

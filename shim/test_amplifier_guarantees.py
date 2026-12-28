@@ -1,37 +1,32 @@
 # test_amplifier_guarantees.py — regression & acceptance suite for
 # the Link Amplifier / multipath bonder guarantees.
 #
-# Filed 28 Dec 2026 from Andy's design draft, as supplied.
-# RUN RECORD (Samus, 28 Dec 2026, pytest 9.2.0 + pytest-asyncio in
-# a throwaway venv — system python is PEP 668 externally-managed):
-#   Case 1 (hedge): PASS. Case 2 (seqlock readers): PASS.
-#   Case 3: FAILS on this VM at the network hop only — this
-#   sandbox denies all UDP sends (EPERM), so zero packets reach
-#   the server socket; the bonder's reroute demonstrably fired
-#   (nic_errors counted dead0 and lo). Case 3's full logic was
-#   verified in-process instead: 3/3 shards accepted including the
-#   delayed same-page shard, duplicates dropped, wrong epoch
-#   rejected (including a valid-tag/wrong-epoch probe at the epoch
-#   branch itself), stale page behind the window rejected. On an
-#   unrestricted host the suite is expected 3/3.
-#   Two defects were caught BY this suite during the run and fixed
-#   in the frozen files: link_amplifier's missing `Any` import
-#   (collection error) and the bonder's attach/close crashing on a
-#   dead socket's fileno (-1).
-# One test-design note: Case 3's wrong-epoch packet carries a zero
-# tag, so it is rejected at the HMAC step before the epoch check is
-# reached — the epoch branch itself is exercised separately in
-# Samus's probe (valid tag, wrong epoch -> rejected at epoch).
+# Filed 28 Dec 2026 from Andy's design drafts (tightened version).
+# RUN RECORD (Samus, 28 Dec 2026, tightened suite, pytest 9.2.0):
+#   Case 1 (hedge race): PASS.
+#   Case 2 (correlated seqlock): PASS — non-vacuous: valid reads
+#   > 0, seq monotonic across 400 syncs, every snapshot's
+#   prefetch_pages matched its medium's LINK_PROFILES entry.
+#   Case 3: FAILS at line 144 (len(received) == 3, got 0) on this
+#   VM only — the sandbox denies all UDP sends (EPERM). The
+#   reroute assertion before it (nic_errors["dead0"] >= 1) PASSED.
+#   Every remaining Case 3 segment was verified in-process:
+#   valid-MAC wrong-epoch rejected at the epoch branch, stale
+#   page behind the window rejected, and the 9,472-shard boundary
+#   pump: with _max_seen=16384 the first in-window shard stays
+#   deduplicated; with the old 8192 it does NOT (the capacity bug,
+#   proven both directions). Expected 3/3 on an unrestricted host.
 import asyncio
+import hashlib
+import hmac
 import os
 import socket
 import struct
 import threading
-import time
 import pytest
 
-from link_amplifier import UniversalLinkAmplifier, LinkMedium
-from multipath_bonder import LinuxMultipathBonder
+from link_amplifier import UniversalLinkAmplifier, LinkMedium, LINK_PROFILES
+from multipath_bonder import LinuxMultipathBonder, AUTH_TAG_BYTES
 
 SHM_TEST = "/dev/shm/tri_ps_bus_regtest"
 
@@ -40,7 +35,7 @@ async def test_failed_hedge_does_not_abort_healthy_primary():
     """Case 1: Hedged task fails fast after 18 ms while primary finishes cleanly at 45 ms."""
     amp = UniversalLinkAmplifier(shm_bus_path=SHM_TEST)
     amp.manual_lock = True
-    amp.locked_medium = LinkMedium.SATELLITE_LEO  # Enables multipath_spray hedging
+    amp.locked_medium = LinkMedium.SATELLITE_LEO
 
     attempt = 0
 
@@ -59,27 +54,49 @@ async def test_failed_hedge_does_not_abort_healthy_primary():
     assert attempt == 2
     amp.close()
 
-def test_concurrent_flock_seqlock_readers_never_see_torn_state():
-    """Case 2: Concurrent reader thread under LOCK_SH always reads even seq & valid magic."""
+def test_concurrent_flock_seqlock_readers_see_consistent_correlated_snapshots():
+    """Case 2: Proves reader achieves valid_reads > 0 with monotonic seq & correlated fields."""
     with open(SHM_TEST, "wb") as f:
         f.truncate(4096)
 
     writer = UniversalLinkAmplifier(shm_bus_path=SHM_TEST)
     reader = UniversalLinkAmplifier(shm_bus_path=SHM_TEST)
     stop = threading.Event()
-    torn_reads = []
+
+    valid_reads = 0
+    inconsistent_snapshots = []
+    non_monotonic_seqs = []
 
     def reader_loop():
+        nonlocal valid_reads
+        last_seq = 0
         while not stop.is_set():
             snap = reader.read_from_shared_bus()
-            if snap is not None and (snap["seq"] & 1) != 0:
-                torn_reads.append(snap)
+            if snap is None:
+                continue
+            valid_reads += 1
+            if snap["seq"] < last_seq:
+                non_monotonic_seqs.append((last_seq, snap["seq"]))
+            last_seq = snap["seq"]
+
+            med = LinkMedium[snap["medium"]]
+            expected_prefetch = LINK_PROFILES[med].recommended_prefetch_pages
+            if snap["prefetch_pages"] != expected_prefetch:
+                inconsistent_snapshots.append(snap)
 
     t = threading.Thread(target=reader_loop, daemon=True)
     t.start()
 
-    for i in range(200):
-        writer.record_network_rtt(15.0 + (i % 40))
+    media_cycle = [
+        LinkMedium.FIBER_ETHERNET,
+        LinkMedium.WIFI_MESH,
+        LinkMedium.CELLULAR_5G,
+        LinkMedium.SATELLITE_LEO,
+    ]
+    writer.manual_lock = True
+    for i in range(400):
+        writer.locked_medium = media_cycle[i % len(media_cycle)]
+        writer.ewma_rtt_ms = 10.0 + (i * 0.25)
         writer.sync_to_shared_bus()
 
     stop.set()
@@ -88,11 +105,13 @@ def test_concurrent_flock_seqlock_readers_never_see_torn_state():
     reader.close()
     os.unlink(SHM_TEST)
 
-    assert len(torn_reads) == 0
+    assert valid_reads > 0, "Reader never observed a valid snapshot"
+    assert len(non_monotonic_seqs) == 0, f"Sequence regressed: {non_monotonic_seqs}"
+    assert len(inconsistent_snapshots) == 0, f"Torn cross-field payload: {inconsistent_snapshots}"
 
 @pytest.mark.asyncio
-async def test_replay_epoch_reordering_and_nic_reroute():
-    """Case 3: Verifies delayed same-page shards pass, stale/wrong-epoch replays drop, and NIC failure reroutes."""
+async def test_replay_epoch_reordering_nic_reroute_and_window_dedup():
+    """Case 3: Verifies NIC reroute on live-injected dead socket, valid-MAC epoch rejection, and 128-page dedup."""
     received = []
     srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     srv.bind(("127.0.0.1", 0))
@@ -106,22 +125,21 @@ async def test_replay_epoch_reordering_and_nic_reroute():
         on_verified_datagram=lambda data, iface: received.append(data),
     )
 
-    # Inject a dead socket entry to verify striped send reroutes to healthy 'lo' socket
+    loop = asyncio.get_running_loop()
+    bonder.attach_to_loop(loop)
+
+    # Inject closed socket AFTER attach_to_loop so sock_sendto raises OSError and reroutes to 'lo'
     dead_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dead_sock.close()
     bonder.sockets = {"dead0": dead_sock, "lo": bonder.sockets["lo"]}
 
-    loop = asyncio.get_running_loop()
-    bonder.attach_to_loop(loop)
-
-    # Build out-of-order shards for page 200 (shard 5 arrives before shard 0)
     pkt_p200_s5 = struct.pack("!QHHBI", 200, 5, 74, 0, 1) + b"\xAA" * 16
     pkt_p200_s0 = struct.pack("!QHHBI", 200, 0, 74, 0, 2) + b"\xBB" * 16
     pkt_p201_s0 = struct.pack("!QHHBI", 201, 0, 74, 0, 3) + b"\xCC" * 16
 
     await bonder.send_amplified_burst([pkt_p200_s5, pkt_p201_s0, pkt_p200_s0], data_shard_count=64)
+    assert bonder.nic_errors["dead0"] >= 1
 
-    # Drain server socket & feed back to bonder's signed verifier
     await asyncio.sleep(0.02)
     while True:
         try:
@@ -129,21 +147,32 @@ async def test_replay_epoch_reordering_and_nic_reroute():
             verified = bonder._verify_and_dedup(wire_pkt)
             if verified is not None:
                 received.append(verified)
-            # Replay exact same packet -> must be rejected as duplicate
             assert bonder._verify_and_dedup(wire_pkt) is None
         except BlockingIOError:
             break
 
-    # Delayed shard 0 of page 200 MUST still be accepted after page 201 arrived
     assert len(received) == 3
 
-    # Wrong epoch packet must be rejected
-    bad_epoch = struct.pack("!I", bonder.session_epoch ^ 0x12345678) + pkt_p201_s0 + b"\x00" * 8
-    assert bonder._verify_and_dedup(bad_epoch) is None
+    # Valid BLAKE2s MAC with wrong session_epoch -> specifically tests epoch check
+    bad_epoch_framed = struct.pack("!I", bonder.session_epoch ^ 0x12345678) + pkt_p201_s0
+    bad_epoch_tag = hashlib.blake2s(bad_epoch_framed, key=bonder.auth_key, digest_size=AUTH_TAG_BYTES).digest()
+    assert bonder._verify_and_dedup(bad_epoch_framed + bad_epoch_tag) is None
 
-    # Stale page_id behind sliding replay window (201 - 128 = 73 -> page 10 rejected)
+    # Stale page_id behind 128-page replay window (201 - 128 = 73 -> page 10 rejected)
     stale_pkt = bonder._sign_packet(struct.pack("!QHHBI", 10, 0, 74, 0, 4) + b"\xDD" * 16)
     assert bonder._verify_and_dedup(stale_pkt) is None
+
+    # Boundary check: pump > 8,192 shards (128 pages * 74 shards = 9,472) and verify first shard is still deduplicated
+    first_in_window = bonder._sign_packet(struct.pack("!QHHBI", 300, 0, 74, 0, 1) + b"\xEE" * 16)
+    assert bonder._verify_and_dedup(first_in_window) is not None
+    for pid in range(300, 428):
+        for sidx in range(74):
+            if pid == 300 and sidx == 0:
+                continue
+            sp = bonder._sign_packet(struct.pack("!QHHBI", pid, sidx, 74, 0, 1) + b"\xEE" * 16)
+            assert bonder._verify_and_dedup(sp) is not None
+    # Still inside 128-page window (427 - 128 = 299 <= 300) -> must still be deduplicated!
+    assert bonder._verify_and_dedup(first_in_window) is None
 
     bonder.close()
     srv.close()
