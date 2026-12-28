@@ -201,6 +201,43 @@ def evaluate_token_dispatch_rate(
 
     return decision
 
+from link_amplifier import UniversalLinkAmplifier, LinkMedium, LINK_PROFILES
+
+_AMPLIFIER = UniversalLinkAmplifier()
+
+@mcp.tool()
+def get_amplified_link_profile() -> Dict[str, Any]:
+    iface, medium = _AMPLIFIER.detect_active_interface()
+    prof = _AMPLIFIER.current_profile()
+    _AMPLIFIER.sync_to_shared_bus()
+    return {
+        "interface": iface,
+        "link_medium": medium.name,
+        "ewma_rtt_ms": round(_AMPLIFIER.ewma_rtt_ms, 2),
+        "ewma_jitter_ms": round(_AMPLIFIER.ewma_jitter_ms, 2),
+        "est_packet_loss": round(_AMPLIFIER.packet_loss_est, 4),
+        "optimal_mtu_payload": prof.mtu_payload_bytes,
+        "fec_parity_shards": prof.fec_parity_shards,
+        "pacing_us": prof.pacing_us,
+        "multipath_spray_enabled": prof.multipath_spray,
+        "recommended_prefetch_pages": prof.recommended_prefetch_pages,
+    }
+
+@mcp.tool()
+def set_link_amplifier_profile(medium_name: str) -> Dict[str, Any]:
+    medium = LinkMedium[medium_name.upper()]
+    _AMPLIFIER.active_medium = medium
+    _AMPLIFIER.sync_to_shared_bus()
+    prof = _AMPLIFIER.current_profile()
+    return {
+        "status": "AMPLIFIER_PROFILE_LOCKED",
+        "link_medium": medium.name,
+        "optimal_mtu_payload": prof.mtu_payload_bytes,
+        "fec_parity_shards": prof.fec_parity_shards,
+        "pacing_us": prof.pacing_us,
+        "recommended_prefetch_pages": prof.recommended_prefetch_pages,
+    }
+
 @mcp.tool()
 def read_tri_ps_bus_slice(
     byte_offset: int = 0x045000,
