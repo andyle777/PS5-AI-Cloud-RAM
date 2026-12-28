@@ -81,7 +81,7 @@ logs-cloud:
 
 # Linux kernel network tuning for 5G/Starlink uplinks (draft-supplied,
 # 28 Dec 2026): fq_codel + BBR, 16 MiB socket buffers, and CAP_NET_RAW
-CAP_NET_RAW for SO_BINDTODEVICE is scoped via
+# for SO_BINDTODEVICE is scoped via
 # AmbientCapabilities in triple-ps-stack.service (hardened revision,
 # 28 Dec 2026) — no global setcap on /usr/bin/python3. NOT run on
 # this VM (no sudo); dry-run verified only.
