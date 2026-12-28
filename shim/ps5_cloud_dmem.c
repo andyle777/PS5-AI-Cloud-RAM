@@ -73,3 +73,24 @@ int ps5_hydrate_cloud_dmem_page(int uffd, uintptr_t fault_page_addr, const void 
     };
     return ioctl(uffd, UFFDIO_COPY, &copy);
 }
+
+/*
+ * ps5_poll_uffd_fault — appended 28 Dec 2026 from Andy's bridge draft.
+ * Lets the Python ctypes bridge read fault addresses without
+ * reconstructing struct uffd_msg offsets itself. The returned address
+ * is pre-masked to the 64 KiB cloud page. Compile the shim as a shared
+ * library for the bridge:
+ *   gcc -O2 -fPIC -shared ps5_cloud_dmem.c -o libps5_cloud_dmem.so
+ */
+int ps5_poll_uffd_fault(int uffd, uint64_t *fault_addr_out) {
+    struct uffd_msg msg;
+    ssize_t n = read(uffd, &msg, sizeof(msg));
+    if (n < 0) {
+        return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+    }
+    if (n != sizeof(msg) || msg.event != UFFD_EVENT_PAGEFAULT) {
+        return -1;
+    }
+    *fault_addr_out = (uint64_t)(msg.arg.pagefault.address & ~(PS5_CLOUD_PAGE_SIZE - 1));
+    return 1;
+}

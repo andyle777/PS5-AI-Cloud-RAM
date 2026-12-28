@@ -83,5 +83,16 @@ and decompressed. Verified state:
   with 2+ data shards lost it returns silently wrong bytes. Full
   record in the file header. **Do not wire it into the hydrate path**
   until the codec is replaced with true GF(256) Reed-Solomon.
-  Still open: that codec fix, the ctypes bridge to the C shim, and
-  the server-side page responder.
+  Still open: that codec fix, and the server-side page responder.
+- The ctypes bridge (`shim/ps5_uffd_bridge.py` + the
+  `ps5_poll_uffd_fault` helper appended to the C shim) was filed
+  28 Dec 2026 and verified to the syscall boundary: the .so builds
+  clean and exports all three entry points; the poll helper parses
+  crafted fault messages exactly (address masked to 64 KiB, EAGAIN
+  and non-fault events handled); bridge construction reaches
+  registration and stops at this VM's EPERM gate. Two flags in the
+  file header: the entrypoint's mmap alignment is practical, not
+  contractual; and **the fence above applies to the bridge too** —
+  it hydrates whatever the streamer hands it, with no integrity
+  check, so it stays unwired live until the codec fix + a real
+  per-page CRC land.
