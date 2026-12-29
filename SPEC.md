@@ -39,3 +39,46 @@ sampled on hardware): 1.7 GiB resident — **1.46 GiB direct (GPU)
 memory, 175 MiB heap** — inside a 16 GiB anonymous reservation. The
 unified pool in practice: the GPU side takes the overwhelming share,
 the CPU heap is a rounding error, and the reservation dwarfs both.
+
+---
+
+## B6 staged addenda (estate article upgrade, extension pass, 29 Dec 2026 — NOT landed)
+
+### Addendum 1 — Lone-contributor exclusion for any future telemetry aggregation
+(Transfer: GOOGLE-IONOSPHERE-ANDROID-2026.md. In that work a lone
+phone's per-device bias cannot be solved, so isolated contributors
+are excluded — simultaneously the privacy protection and a
+statistical necessity.)
+
+If this stack ever aggregates memory/telemetry contributions from
+more than one contributor, the design rule is: a contributor whose
+observations do not overlap with any other contributor's is
+EXCLUDED from any joint bias/offset estimate, and the exclusion is
+recorded with its reason. The estimation machinery does not
+transfer (no GNSS timing, no million-device fleet); the exclusion
+rule does. No aggregation surface exists in the current stack, so
+this addendum changes no behaviour today.
+
+### Addendum 2 — Equifinality caveat on fitted spec parameters
+(Transfer: GOOGLE-URBAN-MOBILITY-DIGITAL-TWINS-2026.md —
+equifinality: many different demand inputs produce equivalent
+observed patterns, so fitting observations does not identify the
+true input decomposition.)
+
+The parameters in the table above were adopted as a design record
+from published PS5 / PS5 Pro specifications (see REFERENCES.md).
+Where a parameter is one of several settings consistent with the
+observed behaviour of the emulated stack — prefetch depths, scrub
+cadence, bonder weights and any other tuned emulation constant —
+the record for that parameter must carry the ambiguity ("one of a
+set of settings consistent with observations; not identified")
+rather than presenting a single fitted value as the identified
+truth. This is a documentation rule for future parameter records;
+it changes no current value in the table.
+
+### What these addenda do NOT do
+They do not lift, claim to lift, or modify any environmental gate:
+the userfaultfd EPERM constraint and the UDP-sandbox constraint
+stand exactly as recorded elsewhere. The GF(256) Reed-Solomon +
+per-page CRC32 hydrate path is landed and unchanged. The unified
+gateway remains FILED / HELD — nothing here registers or runs it.
