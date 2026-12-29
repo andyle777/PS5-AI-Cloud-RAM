@@ -9,7 +9,8 @@
 #   (the standing VM gate). Everything past the bridge (drive, NBD,
 #   watchdog, shutdown) is individually verified at module level but
 #   has never run under this launcher anywhere.
-#   DEFECTS in the QUIC branch (against the modules as filed):
+#   DEFECTS in the QUIC branch (against the modules as filed) —
+#   FIXED (29 Dec 2026, Branch 4 §1) for items (1)-(2) below:
 #   (1) make_quic_client_config(ticket_store, cafile=...) — the filed
 #       builder's first parameter IS cafile, so this call raises
 #       TypeError (multiple values for 'cafile'). It passes the ticket
@@ -214,8 +215,10 @@ async def boot_triple_ps_stack(args: argparse.Namespace):
     udp_transport = None
 
     if args.use_quic and HAS_QUIC and os.path.exists(args.cert):
-        ticket_store = PersistentClientTicketStore("/dev/shm/ps5_dmem_0rtt.ticket")
-        qcfg = make_quic_client_config(ticket_store, cafile=args.cert, verify=False)
+        ticket_store = PersistentClientTicketStore(args.ticket_store)
+        resume_ticket = ticket_store.pop_ticket()
+        qcfg = make_quic_client_config(cafile=args.cert, verify=False,
+                                       session_ticket=resume_ticket)
         quic_cm = quic_connect(
             args.cloud_host,
             args.cloud_port,
@@ -223,9 +226,17 @@ async def boot_triple_ps_stack(args: argparse.Namespace):
             create_protocol=lambda *a, **kw: QuicDMEMClientProtocol(
                 *a, prefetcher=prefetcher, on_page_ready=on_page_ready, **kw
             ),
+            session_ticket_handler=ticket_store.save_ticket,
+            # With a resumption ticket, enter immediately so REQ! page
+            # fetches (idempotent reads only — see quic_0rtt_tickets.py
+            # header) can ride 0-RTT. Without one, wait for the full
+            # handshake inside __aenter__ as usual.
+            wait_connected=resume_ticket is None,
         )
         protocol = await quic_cm.__aenter__()
-        if not protocol.is_0rtt_ready():
+        if resume_ticket is not None:
+            # 0-RTT data is already flowing; still confirm the handshake
+            # completes promptly, and fail loudly if it does not.
             await asyncio.wait_for(protocol.handshake_done.wait(), timeout=5.0)
         transport_label = f"0-RTT QUIC + FEC ({args.cloud_host}:{args.cloud_port})"
     else:
@@ -298,6 +309,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cloud-host", default="127.0.0.1", help="AI Cloud DMEM server IP/hostname")
     p.add_argument("--cloud-port", type=int, default=9555, help="AI Cloud DMEM server port")
     p.add_argument("--use-quic", action="store_true", help="Use encrypted 0-RTT QUIC + FEC transport")
+    p.add_argument("--ticket-store", default=None,
+                   help="Path to the persistent 0-RTT ticket store "
+                        "(default: private per-user state dir; never /dev/shm)")
     p.add_argument("--cert", default="dmem_cloud.crt", help="TLS 1.3 server certificate for QUIC")
     p.add_argument("--dmem-window-mb", type=int, default=2048, help="Physical PS5 DMEM LRU cap in MiB")
     p.add_argument("--virtual-disc-gb", type=int, default=25, help="Virtual Blu-Ray capacity in GiB (25 or 50)")

@@ -39,6 +39,7 @@ import numpy as np
 from aioquic.asyncio import connect, serve
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.tls import SessionTicket
 from aioquic.quic.events import DatagramFrameReceived, HandshakeCompleted, QuicEvent
 
 from cloud_dmem_streamer import PAGE_SIZE, AIPagePrefetcher
@@ -190,7 +191,8 @@ def make_quic_server_config(certfile: str = "dmem_cloud.crt", keyfile: str = "dm
     return cfg
 
 
-def make_quic_client_config(cafile: Optional[str] = "dmem_cloud.crt", verify: bool = False) -> QuicConfiguration:
+def make_quic_client_config(cafile: Optional[str] = "dmem_cloud.crt", verify: bool = False,
+                            session_ticket: Optional[SessionTicket] = None) -> QuicConfiguration:
     cfg = QuicConfiguration(
         is_client=True,
         alpn_protocols=["ps5-dmem-fec"],
@@ -199,6 +201,8 @@ def make_quic_client_config(cafile: Optional[str] = "dmem_cloud.crt", verify: bo
         migrate_to_preferred_address=True,
         congestion_control_algorithm="bbr",
     )
+    if session_ticket is not None:
+        cfg.session_ticket = session_ticket
     if verify and cafile:
         cfg.load_verify_locations(cafile)
     else:
