@@ -15,12 +15,11 @@ Environment=PYTHONUNBUFFERED=1
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
 
-# Prepare kernel modules & unprivileged userfaultfd for PS5 DMEM demand paging
+# Prepare kernel modules for PS5 DMEM demand paging
 ExecStartPre=/sbin/modprobe nbd max_part=8
 ExecStartPre=+-/sbin/modprobe tcp_bbr sch_fq
 ExecStartPre=+-/sbin/sysctl -w net.core.default_qdisc=fq
 ExecStartPre=+-/sbin/sysctl -w net.ipv4.tcp_congestion_control=bbr
-ExecStartPre=/sbin/sysctl -w vm.unprivileged_userfaultfd=1
 ExecStartPre=/bin/rm -f ${NBD_SOCK}
 
 # Launch unified Python/C UFFD + 0-RTT QUIC + NBD optical server
